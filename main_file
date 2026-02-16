@@ -1,0 +1,174 @@
+import streamlit as st
+import pandas as pd
+import plotly.express as px
+import wbgapi as wb
+import numpy as np
+
+#PAGE SETUP
+st.set_page_config(page_title="Risk Engine", layout="wide")
+st.title("Global Resilience & Volatility Engine")
+st.markdown("Advanced analytics using live World Bank data to identify economic instability.")
+
+#ROBUST DATA FETCHING & RESHAPING
+@st.cache_data
+def fetch_advanced_data():
+    indicators = {
+        'NY.GDP.PCAP.CD': 'GDP',
+        'FP.CPI.TOTL.ZG': 'Inflation',
+        'EG.ELC.ACCS.ZS': 'Electricity',
+        'NY.ADJ.NNTY.PC.CD': 'Income'
+    }
+    
+    # Fetch data - labels=True gives us 'Country' names instead of just 'AFG'
+    # We fetch it and reset the index to handle the 'Series' and 'Economy' levels
+    df = wb.data.DataFrame(indicators.keys(), time=range(2010, 2025), labels=True)
+    df = df.reset_index()
+
+    # Rename the indicator codes
+    if 'series' in df.columns:
+        df['series'] = df['series'].map(indicators).fillna(df['series'])
+
+    # --- THE MELT (Wide to Long) ---
+    # sample shows years as columns (YR2010, YR2011...). 
+    # We need to turn those into a single 'Year' column.
+    id_vars = [col for col in df.columns if not col.startswith('YR')]
+    value_vars = [col for col in df.columns if col.startswith('YR')]
+    
+    df_long = df.melt(id_vars=id_vars, value_vars=value_vars, 
+                      var_name='Year', value_name='Value')
+
+    # Clean the Year column
+    df_long['Year'] = df_long['Year'].str.replace('YR', '').astype(int)
+
+    # --- PIVOTING INDICATORS ---
+    # We need GDP, Inflation, etc., to be their own columns, not rows
+    # We use 'economy' (ISO code) and 'Country' (Name) as identifiers
+    index_cols = ['economy', 'Country', 'Year']
+    # Ensure we don't have duplicates before pivoting
+    df_final = df_long.pivot_table(index=index_cols, 
+                                   columns='series', 
+                                   values='Value', 
+                                   aggfunc='first').reset_index()
+
+    # Rename 'economy' to 'ID' for the map
+    df_final = df_final.rename(columns={'economy': 'ID'})
+
+    # --- HANDLING MISSING VALUES ---
+    # 1. Sort to ensure interpolation makes sense
+    df_final = df_final.sort_values(['ID', 'Year'])
+    
+    # 2. Group by country and interpolate missing values linearly
+    # This fills gaps like [100, NaN, 120] with 110.
+    for col in indicators.values():
+        if col in df_final.columns:
+            df_final[col] = df_final.groupby('ID')[col].transform(
+                lambda x: x.interpolate(method='linear', limit_direction='both')
+            )
+            # Final fallback for countries with NO data for a metric
+            df_final[col] = df_final[col].fillna(0)
+    
+    return df_final
+
+# Initialize Data
+with st.spinner('Reshaping Global Economic Data...'):
+    try:
+        df = fetch_advanced_data()
+    except Exception as e:
+        st.error(f"Data Processing Error: {e}")
+        st.stop()
+
+# CALCULATIONS
+# Volatility: Standard deviation over a 3-year rolling window
+df['Inflation_Volatility'] = df.groupby('ID')['Inflation'].transform(lambda x: x.rolling(3).std())
+
+# Resilience Score
+# Log scale for GDP prevents wealthy nations from breaking the color scale
+df['Resilience_Score'] = (np.log1p(df['GDP']) + (df['Electricity']/10)) / (df['Inflation'].clip(lower=0) + 1)
+
+# 4. INTERFACE: SIDEBAR
+st.sidebar.header("Global Filters")
+target_year = st.sidebar.slider("Analysis Year", 2012, 2024, 2023)
+
+# Filtered data for the dashboard view
+view_df = df[df['Year'] == target_year].copy()
+
+st.sidebar.header("Data Exports")
+
+# Button 1: Filtered Year Data
+st.sidebar.download_button(
+    label="Download Year Analysis", 
+    data=view_df.to_csv(index=False), 
+    file_name=f'risk_data_{target_year}.csv',
+    key='download-filtered'
+)
+
+# Button 2: Full Processed History (All Years)
+st.sidebar.download_button(
+    label="Download Full History (All Years)", 
+    data=df.to_csv(index=False), 
+    file_name='global_risk_full_history.csv',
+    key='download-full'
+)
+
+# Button 3: Raw Data (Optional - if you want to export before calculations)
+# Assuming 'df' is the processed one, we could store a copy before calculations 
+# "raw" export.
+st.sidebar.download_button(
+    label="Download Raw Data", 
+    data=df.drop(columns=['Resilience_Score', 'Inflation_Volatility']).to_csv(index=False), 
+    file_name='raw_economic_data.csv',
+    key='download-raw'
+)
+
+# VISUALS
+tab1, tab2 = st.tabs(["Risk Analysis", "Global Heatmap"])
+
+with tab1:
+    col1, col2 = st.columns([2, 1])
+    with col1:
+        st.subheader("The 'Crisis' Bubble Chart")
+        # bubble size should not 0 or NaN
+        view_df['Bubble_Size'] = view_df['Inflation_Volatility'].fillna(0.1).clip(lower=0.1)
+        
+        fig_bubble = px.scatter(
+            view_df, x="GDP", y="Inflation", 
+            size="Bubble_Size",
+            color="Resilience_Score",
+            hover_name="Country", 
+            log_x=True,
+            color_continuous_scale="RdYlGn",
+            labels={'Inflation_Volatility': 'Volatility', 'GDP': 'GDP per Capita (USD)'},
+            height=500
+        )
+        st.plotly_chart(fig_bubble, use_container_width=True)
+    
+    with col2:
+        st.subheader("High Risk Watchlist")
+        risk_table = view_df.nlargest(10, 'Inflation_Volatility')[['Country', 'Inflation', 'Inflation_Volatility']]
+        st.dataframe(risk_table, use_container_width=True, hide_index=True)
+
+with tab2:
+    st.subheader("Global Resilience Heatmap")
+    
+    # We use update_geos to set the vertical rotation (lat)
+    fig_map = px.choropleth(
+        view_df, locations="ID",
+        color="Resilience_Score", hover_name="Country",
+        color_continuous_scale="RdYlGn",
+        projection="natural earth",
+        height=600
+    )
+    
+    # Tweak rotation: lat=20 tilts the globe so the North is more visible
+    # lon=0 is standard, but you can change it to center different regions
+    fig_map.update_geos(
+        projection_rotation=dict(lat=20, lon=0, roll=0),
+        showcoastlines=True
+    )
+    
+    st.plotly_chart(fig_map, use_container_width=True)
+
+# 6. DEBUG PREVIEW
+with st.expander("Data Quality Check"):
+    st.write("Processed columns:", list(df.columns))
+    st.dataframe(view_df.head(10))
